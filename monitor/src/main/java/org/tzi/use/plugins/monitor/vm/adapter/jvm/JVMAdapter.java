@@ -5,7 +5,6 @@ package org.tzi.use.plugins.monitor.vm.adapter.jvm;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -15,6 +14,8 @@ import java.util.Set;
 import java.util.Stack;
 import java.util.logging.Level;
 
+import com.sun.jdi.*;
+import com.sun.jdi.connect.AttachingConnector;
 import org.tzi.use.plugins.monitor.MonitorException;
 import org.tzi.use.plugins.monitor.vm.adapter.AbstractVMAdapter;
 import org.tzi.use.plugins.monitor.vm.adapter.InvalidAdapterConfiguration;
@@ -42,21 +43,6 @@ import org.tzi.use.uml.ocl.value.UndefinedValue;
 import org.tzi.use.uml.ocl.value.Value;
 import org.tzi.use.util.StringUtil;
 
-import com.sun.jdi.ArrayReference;
-import com.sun.jdi.BooleanValue;
-import com.sun.jdi.ClassType;
-import com.sun.jdi.Field;
-import com.sun.jdi.IncompatibleThreadStateException;
-import com.sun.jdi.IntegerValue;
-import com.sun.jdi.LongValue;
-import com.sun.jdi.Method;
-import com.sun.jdi.ObjectReference;
-import com.sun.jdi.ReferenceType;
-import com.sun.jdi.StackFrame;
-import com.sun.jdi.StringReference;
-import com.sun.jdi.ThreadReference;
-import com.sun.jdi.VMDisconnectedException;
-import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.connect.Connector.Argument;
 import com.sun.jdi.connect.IllegalConnectorArgumentsException;
 import com.sun.jdi.event.BreakpointEvent;
@@ -71,8 +57,6 @@ import com.sun.jdi.request.EventRequest;
 import com.sun.jdi.request.MethodExitRequest;
 import com.sun.jdi.request.ModificationWatchpointRequest;
 import com.sun.jdi.request.VMDeathRequest;
-import com.sun.tools.jdi.GenericAttachingConnector;
-import com.sun.tools.jdi.SocketAttachingConnector;
 
 /**
  * The adapter for monitoring Java Virtual Machines.
@@ -112,35 +96,43 @@ public class JVMAdapter extends AbstractVMAdapter {
 	/**
      * The connector used to connect to the JVM.
      */
-    private GenericAttachingConnector connector;
+    private final VirtualMachineManager vmManager = Bootstrap.virtualMachineManager();
     
     /**
 	 * The monitored virtual machine
 	 */
 	private VirtualMachine monitoredVM = null;
-    
+
 	/**
      * This thread handles breakpoint events. E.g. call of a method.
      */
     private Thread breakpointWatcher;
-    
+
     /**
      * In memory mapping of type mapping from JVM to the USE monitor type abstraction.
      */
-	private Map<String, VMType> typeMapping = new HashMap<String, VMType>();
-	
-	Collection<Object> c;
-	
+	private Map<String, VMType> typeMapping = new HashMap<>();
+
+	/**
+	 * <p>Constructs a new instance of the {@code JVMAdapter} class.</p>
+	 *
+	 * <p>This constructor initializes the adapter, allowing it to interact with
+	 * a monitored Java Virtual Machine (JVM). It serves as a specialized
+	 * implementation of the abstract virtual machine adapter, enabling
+	 * facilities such as attaching to the JVM, managing breakpoints, and
+	 * handling type and value mappings specific to the JVM environment.</p>
+	 *
+	 * <p>By default, this constructor invokes the initialization mechanism
+	 * provided by its superclass, ensuring that necessary settings and
+	 * configurations are ready for use by the JVM adapter.</p>
+	 */
 	public JVMAdapter() {
 		super();
 	}
-	
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vm.adapter.AbstractVMAdapter#validateSettings()
-	 */
+
 	@Override
 	protected void validateSettings() throws InvalidAdapterConfiguration {
-		if (settings.get(SETTING_HOST) == null || settings.get(SETTING_HOST).equals("") )
+		if (settings.get(SETTING_HOST) == null || settings.get(SETTING_HOST).value.isEmpty())
 			throw new InvalidAdapterConfiguration("The hostname is missing!"); 
 		
 		this.host = settings.get(SETTING_HOST).value;
@@ -158,9 +150,6 @@ public class JVMAdapter extends AbstractVMAdapter {
 		}
 	}
 
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vm.adapter.AbstractVMAdapter#createSettings(java.util.List)
-	 */
 	@Override
 	protected void createSettings(List<VMAdapterSetting> settings) {
 		settings.add(SETTING_HOST, new VMAdapterSetting("Host", "localhost"));
@@ -169,21 +158,21 @@ public class JVMAdapter extends AbstractVMAdapter {
 	}
 
 	/**
-	 * @return
+	 * @return the maximum number of instances to read for a single type.
 	 */
 	public long getMaxInstances() {
 		return maxInstances;
 	}
-	
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vmadapter.VMAdapter#attachToVM()
-	 */
+
 	@Override
 	public void attachToVM() throws MonitorException {
-		this.typeMapping = new HashMap<String, VMType>();
-		
-		connector = new SocketAttachingConnector();
-    	@SuppressWarnings("unchecked")
+		this.typeMapping = new HashMap<>();
+
+		AttachingConnector connector =
+			this.vmManager.attachingConnectors().stream()
+				.filter(ac -> ac.transport().name().equals("dt_socket"))
+				.findFirst().orElseThrow();
+
 		Map<String, Argument> args = connector.defaultArguments();
     	
     	args.get("hostname").setValue(host);
@@ -194,28 +183,20 @@ public class JVMAdapter extends AbstractVMAdapter {
 			// We want to get notified if the VM terminates.
 			VMDeathRequest deathReq = monitoredVM.eventRequestManager().createVMDeathRequest();
 			deathReq.enable();
-		} catch (IOException e) {
-			throw new MonitorException("Could not connect to virtual machine", e);
-		} catch (IllegalConnectorArgumentsException e) {
+		} catch (IOException | IllegalConnectorArgumentsException e) {
 			throw new MonitorException("Could not connect to virtual machine", e);
 		}
-    	
-    	isConnected = true;
+
+        isConnected = true;
     	breakpointWatcher = new Thread(new BreakPointWatcher(), "Monitor breakpoint watcher");
 		breakpointWatcher.start();
 	}
 
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vmadapter.VMAdapter#resume()
-	 */
 	@Override
 	public void resume() {
 		monitoredVM.resume();
 	}
-	
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vmadapter.VMAdapter#stop()
-	 */
+
 	@Override
 	public void stop() {
 		isConnected = false;
@@ -225,17 +206,11 @@ public class JVMAdapter extends AbstractVMAdapter {
 		this.typeMapping = null;
 	}
 
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vmadapter.VMAdapter#suspend()
-	 */
 	@Override
 	public void suspend() {
 		monitoredVM.suspend();		
 	}
-	
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vmadapter.VMAdapter#getVMType(java.lang.String)
-	 */
+
 	@Override
 	public VMType getVMType(String name) {
 		JVMType res = null;
@@ -244,7 +219,7 @@ public class JVMAdapter extends AbstractVMAdapter {
 			List<ReferenceType> classes = monitoredVM.classesByName(name);
     	
 			if (classes.size() == 1) {
-				res = new JVMType(this, classes.get(0));
+				res = new JVMType(this, classes.getFirst());
 			}
 			
 			// Put JVMType or null into mapping.
@@ -287,23 +262,19 @@ public class JVMAdapter extends AbstractVMAdapter {
 					controller.newLogMessage(this, Level.FINER, "Handling JVM events.");
 
 					for (com.sun.jdi.event.Event e : events) {
-						if (e instanceof BreakpointEvent) {
-							BreakpointEvent be = (BreakpointEvent)e;
-							controller.newLogMessage(this, Level.FINE, "Handling operation call.");
+						if (e instanceof BreakpointEvent be) {
+                            controller.newLogMessage(this, Level.FINE, "Handling operation call.");
 							onMethodCall(be);
-						} else if (e instanceof ClassPrepareEvent) {
-							ClassPrepareEvent ce = (ClassPrepareEvent)e;
-							controller.newLogMessage(this, Level.FINE, "Java class loaded:" + ce.referenceType().name() + ".");
+						} else if (e instanceof ClassPrepareEvent ce) {
+                            controller.newLogMessage(this, Level.FINE, "Java class loaded:" + ce.referenceType().name() + ".");
 							JVMType type = new JVMType(JVMAdapter.this, ce.referenceType());
 							typeMapping.put(ce.referenceType().name(), type);
 							controller.onNewVMTypeLoaded(ce, type);
-						} else if (e instanceof ModificationWatchpointEvent) {
-							ModificationWatchpointEvent we = (ModificationWatchpointEvent)e;
-							controller.newLogMessage(this, Level.FINE, "Handling modification watchpoint " + we.field().toString() + ".");
+						} else if (e instanceof ModificationWatchpointEvent we) {
+                            controller.newLogMessage(this, Level.FINE, "Handling modification watchpoint " + we.field().toString() + ".");
 							onUpdateAttribute(we.object(), we.field(), we.valueToBe());
-						} else if (e instanceof MethodExitEvent) {
-							MethodExitEvent me = (MethodExitEvent)e;
-							controller.newLogMessage(this, Level.FINE, "Handling operation exit watchpoint " + me.method().toString() + ".");
+						} else if (e instanceof MethodExitEvent me) {
+                            controller.newLogMessage(this, Level.FINE, "Handling operation exit watchpoint " + me.method().toString() + ".");
 							onMethodExit(me);
 						} else if (e instanceof VMDeathEvent) {
 							controller.newLogMessage(this, Level.INFO, "JVM terminated.");
@@ -327,31 +298,25 @@ public class JVMAdapter extends AbstractVMAdapter {
 							"Error while listening to break points: ["
 									+ ex.getClass().getSimpleName() + "] "
 									+ ex.getMessage());
-					controller.newLogMessage(this, Level.SEVERE, "Disonnecting");
+					controller.newLogMessage(this, Level.SEVERE, "Disconnecting");
 					controller.end();
 					return;
 				}
 			}
 		}
 
-		/* (non-Javadoc)
-		 * @see java.lang.Object#toString()
-		 */
 		@Override
 		public String toString() {
 			return "JVMAdapter.BreakPointWatcher";
 		}
 	}
 
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vmadapter.VMAdapter#registerOperationCallInterest(org.tzi.use.plugins.monitor.vm.mm.VMMethod)
-	 */
 	@Override
 	public void registerOperationCallInterest(VMMethod m) {
 		JVMMethod jvmMethod = (JVMMethod)m;
 		
 		if (jvmMethod.getMethod().location() == null) {
-			controller.newLogMessage(this, Level.WARNING, "Cannot set breakpoints for abstract or interface operation " + m.toString());
+			controller.newLogMessage(this, Level.WARNING, "Cannot set breakpoints for abstract or interface operation %S".formatted(m));
 			return;
 		}
 		
@@ -389,10 +354,11 @@ public class JVMAdapter extends AbstractVMAdapter {
 			currentFrame = thread.frame(0);
 	    	// Check if we are a nested constructor of the same thisObject
 			ObjectReference thisObject = currentFrame.thisObject();
-			
+			assert thisObject != null;
+
 			for (int index = 1; index < breakpointEvent.thread().frameCount(); ++index) {
 				StackFrame frame = thread.frame(index);
-				if (thisObject.equals(frame.thisObject()) && frame.location().method().isConstructor()) {
+                if (thisObject.equals(frame.thisObject()) && frame.location().method().isConstructor()) {
 					controller.newLogMessage(this, Level.FINE, "Nested constructor call.");
 					return;
 				}
@@ -438,11 +404,11 @@ public class JVMAdapter extends AbstractVMAdapter {
      * <li><b>BooleanValue</b> -> BooleanValue</li>
      * 
      * </ul>
-     * Java-value of type {@link ObjectReference} are tried to be mapped to
+     * Java values of type {@link ObjectReference} are tried to be mapped to
      * corresponding USE-objects. If no object is found <code>UndefinedValue</code>
      * is returned.
-     * @param javaValue
-     * @return
+     * @param javaValue The Java value to map.
+     * @return USE value
      */
     public Value getUSEValue(com.sun.jdi.Value javaValue) {
     	Value v = UndefinedValue.instance;
@@ -452,9 +418,8 @@ public class JVMAdapter extends AbstractVMAdapter {
     	if (controller.existsVMObject(javaValue)) {
     		VMObject obj = controller.getVMObject(javaValue);
     		v = new ObjectValue(obj.getUSEObject().cls(), obj.getUSEObject());
-    	} else if (javaValue instanceof ArrayReference) {
-    		ArrayReference javaArray = (ArrayReference)javaValue;
-    		List<com.sun.jdi.Value> javaValues = javaArray.getValues();
+    	} else if (javaValue instanceof ArrayReference javaArray) {
+            List<com.sun.jdi.Value> javaValues = javaArray.getValues();
     		Value[] useValues = new Value[javaValues.size()];
     				
     		for (int i = 0; i < javaValues.size(); ++i) {
@@ -463,18 +428,17 @@ public class JVMAdapter extends AbstractVMAdapter {
     		
     		v = new SequenceValue(TypeFactory.mkVoidType(), useValues);
     		
-		} else if (javaValue instanceof StringReference) {
-			v = new StringValue(((StringReference)javaValue).value());
+		} else if (javaValue instanceof StringReference sr) {
+			v = new StringValue(sr.value());
 		// Primitive integer, i.e., int
-		} else if (javaValue instanceof IntegerValue) {
-			v = org.tzi.use.uml.ocl.value.IntegerValue.valueOf(((IntegerValue)javaValue).intValue());
-		} else if (javaValue instanceof LongValue) {
-			v = org.tzi.use.uml.ocl.value.IntegerValue.valueOf(((LongValue)javaValue).intValue());
-		} else if (javaValue instanceof BooleanValue) {
-			boolean b = ((BooleanValue)javaValue).booleanValue();
+		} else if (javaValue instanceof IntegerValue integerValue) {
+			v = org.tzi.use.uml.ocl.value.IntegerValue.valueOf(integerValue.intValue());
+		} else if (javaValue instanceof LongValue longValue) {
+			v = org.tzi.use.uml.ocl.value.IntegerValue.valueOf(longValue.intValue());
+		} else if (javaValue instanceof BooleanValue booleanValue) {
+			boolean b = booleanValue.booleanValue();
 			v = org.tzi.use.uml.ocl.value.BooleanValue.get(b);
-		} else if (javaValue instanceof ObjectReference) {
-			ObjectReference refValue = (ObjectReference)javaValue;
+		} else if (javaValue instanceof ObjectReference refValue) {
 
 			// Reference integer, i. e., Integer
 			if (refValue.referenceType().name().equals("java.lang.Integer")) {
@@ -505,7 +469,7 @@ public class JVMAdapter extends AbstractVMAdapter {
 		    	
 		    	v = new SequenceValue(TypeFactory.mkVoidType(), useValues);
 			} else if (refValue.type().name().equals("java.util.HashSet")) {
-				List<Value> useValues = new LinkedList<Value>();
+				List<Value> useValues = new LinkedList<>();
 				
 				// HashSet uses the private field "map:HashMap" to store the values
 		    	Field field = refValue.referenceType().fieldByName("map");
@@ -542,7 +506,7 @@ public class JVMAdapter extends AbstractVMAdapter {
 		    	
 		    	v = new SetValue(TypeFactory.mkVoidType(), useValues);
 			} else if (refValue.type().name().equals("java.util.TreeMap")) {
-				List<Value> useValues = new LinkedList<Value>();
+				List<Value> useValues = new LinkedList<>();
 				
 				// TreeMap uses nodes starting with the private field "map:root"
 		    	Field field = refValue.referenceType().fieldByName("root");
@@ -563,9 +527,9 @@ public class JVMAdapter extends AbstractVMAdapter {
 			    	ObjectReference child;
 			    	
 			    	// Values are stored in the fields "left" and "right"
-			    	Stack<ObjectReference> toDo = new Stack<ObjectReference>();
+			    	Stack<ObjectReference> toDo = new Stack<>();
 			    	toDo.add(currentNode);
-			    	List<TupleValue.Part> parts = new ArrayList<TupleValue.Part>();
+			    	List<TupleValue.Part> parts = new ArrayList<>();
 			    	
 			    	while (!toDo.isEmpty()) { 
 			    		currentNode = toDo.pop();
@@ -588,7 +552,7 @@ public class JVMAdapter extends AbstractVMAdapter {
 			    }
 		    	v = new SetValue(TypeFactory.mkVoidType(), useValues);
 			} else if (refValue.type().name().equals("java.util.HashMap")) {
-				List<Value> useValues = new LinkedList<Value>();
+				List<Value> useValues = new LinkedList<>();
 				
 		    	// Values are stored in the field "table[]:Entry"
 		    	Field field = refValue.referenceType().fieldByName("table");
@@ -619,7 +583,7 @@ public class JVMAdapter extends AbstractVMAdapter {
 		    				Value useKey = getUSEValue(keyObject);
 		    				Value useValue = getUSEValue(valueObject);
 		    				
-		    				List<TupleValue.Part> parts = new ArrayList<TupleValue.Part>(1);
+		    				List<TupleValue.Part> parts = new ArrayList<>(1);
 		    				parts.add(new TupleValue.Part(0, "key", useKey));
 		    				parts.add(new TupleValue.Part(1, "value", useValue));
 			    		
@@ -645,15 +609,14 @@ public class JVMAdapter extends AbstractVMAdapter {
 	private TupleType createMapTuple() {
 		TupleType.Part keyPart = new TupleType.Part(0, "key", TypeFactory.mkOclAny());
 		TupleType.Part valPart = new TupleType.Part(1, "value", TypeFactory.mkOclAny());
-		
-		TupleType resType = TypeFactory.mkTuple(new TupleType.Part[]{keyPart, valPart});
-		return resType;
+
+        return TypeFactory.mkTuple(new TupleType.Part[]{keyPart, valPart});
 	}
 
     /**
-	 * @param expectedType
-	 * @param javaValue
-	 * @return
+	 * Returns the mapped USE enum value of <code>javaValue</code>.
+	 * @param javaValue The <code>ObjectReference</code> representing the enum value.
+	 * @return The USE enum value.
 	 */
 	private Value getUSEEnumValue(ObjectReference javaValue) {
 		org.tzi.use.uml.ocl.type.EnumType enumType = controller.getEnumerationType(javaValue.type().name());
@@ -662,16 +625,14 @@ public class JVMAdapter extends AbstractVMAdapter {
 			controller.newLogMessage(this, Level.WARNING, "Unhandled enum type:" + javaValue.type().name());
 			return UndefinedValue.instance;
 		}
+
+        Field nameField = javaValue.referenceType().fieldByName("name");
 		
-		ObjectReference enumValue = (ObjectReference)javaValue;
-		Field nameField = enumValue.referenceType().fieldByName("name");
-		
-		StringReference enumLiteral = (StringReference)enumValue.getValue(nameField);
+		StringReference enumLiteral = (StringReference) javaValue.getValue(nameField);
 		String litString = enumLiteral.value();
 		
 		try {
-			EnumValue v = new EnumValue(enumType, litString);
-			return v;
+            return new EnumValue(enumType, litString);
 		} catch (IllegalArgumentException e) {
 			controller.newLogMessage(this, Level.WARNING, e.getMessage());
 		}
@@ -680,8 +641,9 @@ public class JVMAdapter extends AbstractVMAdapter {
 	}
 	
 	/**
-	 * @param jvmType
-	 * @return
+	 * Reads all instances of the given type from the monitored JVM.
+	 * @param jvmType The type to read instances for.
+	 * @return A set of VMObjects representing the instances.
 	 */
 	public Set<VMObject> readInstances(JVMType jvmType) {
 		List<ObjectReference> instances = jvmType.getType().instances(getMaxInstances());
@@ -694,7 +656,7 @@ public class JVMAdapter extends AbstractVMAdapter {
 							+ StringUtil.inQuotes(jvmType.getName()) + " in JVM!");
 		}
 		
-		Set<VMObject> vmObjects = new HashSet<VMObject>(instances.size());
+		Set<VMObject> vmObjects = new HashSet<>(instances.size());
 		for (ObjectReference ref : instances) {
 			JVMObject obj = createVMObject(ref);
 			vmObjects.add(obj);
@@ -704,20 +666,19 @@ public class JVMAdapter extends AbstractVMAdapter {
 	}
 
 	private JVMObject createVMObject(ObjectReference ref) {
-		JVMObject obj = new JVMObject(this, ref);
-		return obj;
+        return new JVMObject(this, ref);
 	}
 
-	/* (non-Javadoc)
-	 * @see java.lang.Object#toString()
-	 */
 	@Override
 	public String toString() {
 		return "JVMAdapter";
 	}
 
 	/**
-	 * @param thread
+	 * Returns the this object for the given thread.
+	 * @param thread The thread to get the this object for.
+	 * @return The this object.
+	 * @throws VMAccessException if the this object could not be retrieved.
 	 */
 	public VMObject getThisObjectForThread(ThreadReference thread) throws VMAccessException {
 		StackFrame currentFrame;
@@ -728,14 +689,10 @@ public class JVMAdapter extends AbstractVMAdapter {
 		}
 		
     	ObjectReference javaObject = currentFrame.thisObject();
-    	VMObject thisValue = controller.getVMObject(javaObject);
-    	
-    	return thisValue;
+
+        return controller.getVMObject(javaObject);
 	}
-	
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vm.adapter.VMAdapter#registerMethodExit(org.tzi.use.plugins.monitor.vm.mm.VMMethodCall)
-	 */
+
 	@Override
 	public void registerMethodExit(VMMethodCall call) {
 		JVMMethodCall jvmCall = (JVMMethodCall)call;
@@ -756,9 +713,6 @@ public class JVMAdapter extends AbstractVMAdapter {
 		req.enable();
 	}
 
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vm.adapter.VMAdapter#unregisterOperationeExit(java.lang.Object)
-	 */
 	@Override
 	public void unregisterOperationeExit(Object adapterExitInformation) {
 		MethodExitEvent exitEvent = (MethodExitEvent)adapterExitInformation;
@@ -770,25 +724,19 @@ public class JVMAdapter extends AbstractVMAdapter {
 						+ StringUtil.inQuotes(exitEvent.request().toString()));
 	}
 
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vm.adapter.VMAdapter#getMethodResultValue(java.lang.Object)
-	 */
 	@Override
 	public Value getMethodResultValue(Object adapterExitInformation) {
 		MethodExitEvent exitEvent = (MethodExitEvent)adapterExitInformation;
 		return getUSEValue(exitEvent.returnValue());
 	}
 
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vm.adapter.VMAdapter#registerConstructorCallInterest(org.tzi.use.plugins.monitor.vm.mm.VMType)
-	 */
 	@Override
 	public void registerConstructorCallInterest(VMType vmType) {
 		JVMType type = (JVMType)vmType;
 		
 		for (Method m : type.getType().methods()) {
 			if (m.isConstructor()) {
-				controller.newLogMessage(this, Level.FINE, "Registering constructor " + m.toString());
+				controller.newLogMessage(this, Level.FINE, "Registering constructor %s".formatted(m));
 				BreakpointRequest req = monitoredVM.eventRequestManager().createBreakpointRequest(m.location());
 				req.setSuspendPolicy(EventRequest.SUSPEND_ALL);
 				req.enable();
@@ -797,9 +745,6 @@ public class JVMAdapter extends AbstractVMAdapter {
 		
 	}
 
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vm.adapter.VMAdapter#registerFieldModificationInterest(org.tzi.use.plugins.monitor.vm.mm.VMField)
-	 */
 	@Override
 	public void registerFieldModificationInterest(VMField f) {
 		JVMField jvmField = (JVMField)f;
@@ -809,9 +754,6 @@ public class JVMAdapter extends AbstractVMAdapter {
 		req.enable();
 	}
 
-	/* (non-Javadoc)
-	 * @see org.tzi.use.plugins.monitor.vm.adapter.VMAdapter#unregisterClassPrepareInterest(java.lang.Object)
-	 */
 	@Override
 	public void unregisterClassPrepareInterest(Object adapterEventInformation) {
 		ClassPrepareEvent e = (ClassPrepareEvent)adapterEventInformation;

@@ -63,9 +63,6 @@
                 <version>3.8.1</version>
                 <configuration>
                     <fork>true</fork>
-                    <compilerArgs>
-                        --add-exports=jdk.jdi/com.sun.tools.jdi=ALL-UNNAMED
-                    </compilerArgs>
                 </configuration>
             </plugin>
             <plugin>
